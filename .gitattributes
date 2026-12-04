@@ -1,9 +1,10 @@
 * text=auto
 
-# Windows-скрипты должны оставаться с CRLF: cmd.exe плохо переносит LF
-*.cmd text eol=crlf
-*.bat text eol=crlf
-*.ps1 text eol=crlf
+# .cmd/.bat храним с реальными CRLF в репозитории (-text отключает
+# нормализацию, diff оставляет текстовый): иначе Download ZIP/raw отдаёт LF,
+# а cmd.exe с LF в метках ломается.
+*.cmd -text diff
+*.bat -text diff
 
 # Исполняемый POSIX-скрипт не должен получать CRLF при checkout на Windows
 skills/jira/scripts/jira text eol=lf
