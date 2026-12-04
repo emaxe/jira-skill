@@ -1,5 +1,7 @@
 # jira-skill
 
+[![skills.sh](https://skills.sh/b/emaxe/jira-skill)](https://skills.sh/emaxe/jira-skill)
+
 Универсальный скилл + CLI для Jira REST API v2. Работает с любой инсталляцией:
 Jira Cloud (`https://<company>.atlassian.net`) и Jira Server / Data Center
 (`https://jira.example.com`). Ничего не зашито под конкретную компанию —
@@ -22,6 +24,25 @@ URL и способ авторизации задаются при первом 
 
 ## Установка
 
+### Через skills.sh (одной командой)
+
+```bash
+# в текущий проект (OpenCode: .agents/skills/jira)
+npx skills add emaxe/jira-skill
+
+# глобально для OpenCode, без интерактивных вопросов
+npx skills add emaxe/jira-skill --skill jira -g -a opencode -y
+
+# другой агент (claude-code, codex, cursor, copilot, …)
+npx skills add emaxe/jira-skill --skill jira -g -a claude-code
+```
+
+Нужен Node.js 22.20+. Полезное: `--list` — показать скиллы в репозитории,
+`--all` — все скиллы всем агентам, `--copy` — копировать вместо symlink,
+`--skill '*'` — все скиллы выбранному агенту. Список поддерживаемых агентов
+и путей установки — в
+[документации CLI](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
+
 ### Как скилл
 
 Склонируйте репозиторий и скопируйте каталог `skills/jira` в папку скиллов
@@ -32,8 +53,9 @@ git clone https://github.com/emaxe/jira-skill.git /tmp/jira-skill
 cp -R /tmp/jira-skill/skills/jira ~/.config/opencode/skills/jira
 ```
 
-Для проекта — в `<project>/skills/jira`. Содержимое каталога — это и есть
-скилл: `SKILL.md` описывает сценарии, `scripts/jira` исполняет.
+Для проекта — в каталог скиллов агента, например `.agents/skills/jira`
+(путь OpenCode). Содержимое каталога `skills/jira` — это и есть скилл:
+`SKILL.md` описывает сценарии, `scripts/jira` исполняет.
 
 ### Как CLI
 
