@@ -1,0 +1,9 @@
+* text=auto
+
+# Windows-скрипты должны оставаться с CRLF: cmd.exe плохо переносит LF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Исполняемый POSIX-скрипт не должен получать CRLF при checkout на Windows
+skills/jira/scripts/jira text eol=lf

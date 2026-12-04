@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""jira — универсальный CLI для Jira REST API v2.
+
+Поддерживает Jira Cloud (email + API token, Basic) и Jira Server/Data Center
+(Personal Access Token, Bearer; либо Basic с логином и паролем).
+
+Команды:
+    jira auth            интерактивный мастер настройки доступа
+    jira check           проверить авторизацию
+    jira get KEY         прочитать задачу
+    jira search JQL      найти задачи
+    jira comments KEY    комментарии задачи
+    jira transitions KEY доступные переходы
+    jira transition KEY STATUS [--comment TEXT] [--yes]
+    jira comment KEY --text TEXT [--yes]
+    jira create ... [--yes]
+    jira edit KEY ... [--yes]
+    jira projects [QUERY]
+    jira fields [QUERY]
+    jira api METHOD PATH [--query k=v] [--data JSON]
+    jira config show
+
+Конфиг по умолчанию (каталог зависит от ОС):
+    Windows      %LOCALAPPDATA%\jira\config.json
+    macOS        ~/Library/Application Support/jira/config.json
+    Linux/прочие $XDG_CONFIG_HOME/jira/config.json, иначе ~/.config/jira/config.json
+Переопределение: --config, $JIRA_CONFIG, $XDG_CONFIG_HOME (в любой ОС).
+Права файла: 0600 на POSIX, ACL «только текущий пользователь» на Windows.
+Старые пути (~/.config/jira/config.json) читаются и переносятся при записи.
+Переменные окружения JIRA_URL, JIRA_TOKEN, JIRA_EMAIL/JIRA_USER,
+JIRA_AUTH_TYPE перекрывают конфиг.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import json
+import locale
+import os
+import re
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "1.1.0"
+DEFAULT_TIMEOUT = 30
+DEFAULT_FIELDS = (
+    "summary,status,assignee,reporter,priority,issuetype,"
+    "created,updated,labels,parent"
+)
+WRITE_ENV = "JIRA_ALLOW_WRITE"
+
+
+class ConfigError(Exception):
+    """Нет настроек или они некорректны."""
+
+
+class UsageError(Exception):
+    """Команда вызвана неверно (выход 2)."""
+
+
+class JiraError(Exception):
+    def __init__(self, status, message, payload=None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.payload = payload
+
+
+# --------------------------------------------------------------------------
+# Конфигурация
+# --------------------------------------------------------------------------
+
+APP_DIR = "jira"
+CONFIG_NAME = "config.json"
+
+
+def launcher_hint():
+    """Как вызывать CLI в текущей ОС."""
+    return "scripts\\jira.cmd" if os.name == "nt" else "scripts/jira"
+
+
+def _home():
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError):
+        return Path(os.path.expanduser("~"))
+
+
+def platform_kind():
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "posix"
+
+
+def default_config_dir(platform=None, env=None, home=None):
+    """Каталог конфига по правилам ОС: LocalAppData / App Support / XDG."""
+    kind = platform or platform_kind()
+    env = os.environ if env is None else env
+    base_home = str(home or _home())
+
+    if kind == "windows":
+        base = env.get("LOCALAPPDATA") or env.get("APPDATA")
+        if base:
+            return os.path.join(base, APP_DIR)
+        return os.path.join(base_home, "AppData", "Local", APP_DIR)
+    if kind == "macos":
+        return os.path.join(base_home, "Library", "Application Support", APP_DIR)
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(os.path.expanduser(xdg), APP_DIR)
+    return os.path.join(base_home, ".config", APP_DIR)
+
+
+def legacy_config_files(home=None):
+    """Где конфиг мог лежать раньше: читаем, при сохранении переносим."""
+    base_home = str(home or _home())
+    candidates = [
+        os.path.join(base_home, ".config", APP_DIR, CONFIG_NAME),
+        os.path.join(base_home, "Library", "Application Support", APP_DIR,
+                     CONFIG_NAME),
+    ]
+    for key in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(key)
+        if base:
+            candidates.append(os.path.join(base, APP_DIR, CONFIG_NAME))
+    return candidates
+
+
+def config_path(explicit=None):
+    """Канонический путь конфига: сюда пишем новые настройки."""
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ.get("JIRA_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(os.path.expanduser(xdg)) / APP_DIR / CONFIG_NAME
+    return Path(default_config_dir()) / CONFIG_NAME
+
+
+def find_config(explicit=None):
+    """Существующий конфиг: канонический, затем старые места."""
+    canonical = config_path(explicit)
+    if canonical.exists():
+        return canonical
+    if explicit or os.environ.get("JIRA_CONFIG"):
+        return canonical
+    for raw in legacy_config_files():
+        candidate = Path(raw)
+        if candidate != canonical and candidate.exists():
+            return candidate
+    return canonical
+
+
+def _windows_user_sid():
+    try:
+        result = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for part in result.stdout.replace('"', " ").split(","):
+        part = part.strip()
+        if part.upper().startswith("S-1-"):
+            return part
+    return None
+
+
+def _harden_windows(path, directory=False):
+    sid = _windows_user_sid()
+    principal = ("*" + sid) if sid else (os.environ.get("USERNAME") or "")
+    if not principal:
+        return False
+    grant = principal + (":(OI)(CI)F" if directory else ":F")
+    try:
+        result = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
+            capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def harden_path(path, directory=False):
+    """Ограничить доступ владельцем: 0700/0600 на POSIX, ACL на Windows."""
+    if os.name == "nt":
+        return _harden_windows(path, directory)
+    try:
+        os.chmod(path, 0o700 if directory else 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def permissions_note(path):
+    path = Path(path)
+    if not path.exists():
+        return "файл ещё не создан"
+    if os.name == "nt":
+        return "ACL: только текущий пользователь"
+    mode = stat.S_IMODE(path.stat().st_mode)
+    note = "%03o" % mode
+    if mode & 0o077:
+        note += " (ВНИМАНИЕ: файл доступен другим пользователям)"
+    return note
+
+
+def load_config(explicit=None):
+    path = find_config(explicit)
+    cfg = {"_path": str(path)}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError(
+                "Не удалось прочитать конфиг %s: %s" % (path, exc)
+            ) from None
+        if isinstance(raw, dict):
+            cfg.update(raw)
+            cfg["_path"] = str(path)
+    overrides = (
+        ("JIRA_URL", "url"),
+        ("JIRA_TOKEN", "token"),
+        ("JIRA_AUTH_TYPE", "auth_type"),
+        ("JIRA_EMAIL", "user"),
+        ("JIRA_USER", "user"),
+    )
+    for env, key in overrides:
+        value = os.environ.get(env)
+        if value:
+            cfg[key] = value.strip()
+    if "JIRA_NO_PROXY" in os.environ:
+        cfg["no_proxy"] = os.environ["JIRA_NO_PROXY"].strip().lower() not in (
+            "", "0", "false", "no", "off",
+        )
+    cfg.setdefault("auth_type", "bearer")
+    return cfg
+
+
+def save_config(cfg, explicit=None):
+    """Записать конфиг атомарно и ограничить доступ к нему."""
+    path = config_path(explicit)
+    created_dir = not path.parent.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if created_dir:
+        # Свой каталог закрываем; чужой (--config) не трогаем, чтобы
+        # не отобрать доступ у других пользователей.
+        harden_path(path.parent, directory=True)
+    payload = {}
+    for key in ("url", "auth_type", "token", "user", "no_proxy"):
+        value = cfg.get(key)
+        if value not in (None, ""):
+            payload[key] = value
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        harden_path(tmp)
+        for attempt in range(3):
+            try:
+                os.replace(str(tmp), str(path))
+                break
+            except PermissionError:
+                # Windows: файл может быть кратко занят антивирусом
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    harden_path(path)
+    previous = cfg.get("_path")
+    if previous and Path(previous) != path and Path(previous).exists():
+        try:
+            Path(previous).unlink()
+        except OSError:
+            return path
+        print("Старый конфиг перенесён: %s" % previous)
+    return path
+
+
+def normalize_url(value):
+    raw = (value or "").strip()
+    if not raw:
+        raise ConfigError("URL Jira не задан.")
+    if not re.match(r"^https?://", raw, re.I):
+        raw = "https://" + raw
+    parsed = urllib.parse.urlparse(raw)
+    if not parsed.hostname:
+        raise ConfigError("Некорректный URL Jira: %s" % value)
+    path = parsed.path.rstrip("/")
+    for suffix in ("/rest/api/2", "/rest/api/3"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+    return "%s://%s%s" % (parsed.scheme, parsed.netloc, path)
+
+
+def is_cloud_host(url):
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    return host.endswith(".atlassian.net")
+
+
+def guess_auth_type(url):
+    return "basic" if is_cloud_host(url) else "bearer"
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+def auth_headers(cfg):
+    token = (cfg.get("token") or "").strip()
+    if not token:
+        raise ConfigError(
+            "Jira ещё не настроена: нет токена.\n"
+            "Запустите мастер: %s auth" % launcher_hint()
+        )
+    auth = (cfg.get("auth_type") or "bearer").lower()
+    if auth == "basic":
+        user = (cfg.get("user") or "").strip()
+        if not user:
+            raise ConfigError(
+                "Для Basic-авторизации нужен логин/email (--user).\n"
+                "Перезапустите: %s auth" % launcher_hint()
+            )
+        raw = ("%s:%s" % (user, token)).encode("utf-8")
+        return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
+    if auth != "bearer":
+        raise ConfigError("Неизвестный тип авторизации: %s" % auth)
+    return {"Authorization": "Bearer " + token}
+
+
+def error_message(payload):
+    if not isinstance(payload, dict):
+        return ""
+    parts = [str(item) for item in payload.get("errorMessages") or []]
+    errors = payload.get("errors")
+    if isinstance(errors, dict):
+        for key, value in errors.items():
+            parts.append("%s: %s" % (key, value))
+    return "; ".join(parts)
+
+
+def api_request(cfg, method, path, params=None, data=None, base_url=None,
+                timeout=None):
+    base = (base_url or cfg.get("url") or "").rstrip("/")
+    if not base:
+        raise ConfigError(
+            "Jira ещё не настроена: нет URL.\n"
+            "Запустите мастер: %s auth" % launcher_hint()
+        )
+    if not path.startswith("/"):
+        path = "/" + path
+    url = base + path
+    query = {k: v for k, v in (params or {}).items() if v not in (None, "")}
+    if query:
+        url += "?" + urllib.parse.urlencode(query, doseq=True)
+
+    headers = {"Accept": "application/json", "User-Agent": "jira-skill/" + VERSION}
+    if cfg.get("token"):
+        headers.update(auth_headers(cfg))
+    body = None
+    if data is not None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    handlers = []
+    if cfg.get("no_proxy"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method.upper())
+    effective_timeout = timeout or cfg.get("_timeout") or DEFAULT_TIMEOUT
+    try:
+        with opener.open(request, timeout=effective_timeout) as response:
+            raw = response.read()
+        return json.loads("{}" if not raw else raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        payload = None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        message = (error_message(payload)
+                   or raw.decode("utf-8", "replace").strip()[:500]
+                   or str(exc.reason))
+        raise JiraError(exc.code, message, payload) from None
+    except urllib.error.URLError as exc:
+        raise JiraError(0, "Сетевая ошибка: %s" % exc.reason) from None
+    except (TimeoutError, socket.timeout):
+        raise JiraError(0, "Таймаут %s с" % effective_timeout) from None
+
+
+# --------------------------------------------------------------------------
+# Мастер авторизации
+# --------------------------------------------------------------------------
+
+CLOUD_HELP = """\
+Jira Cloud: нужен API token (не пароль).
+  1. Откройте https://id.atlassian.com/manage-profile/security/api-tokens
+  2. Create API token → название → Create
+  3. Скопируйте токен: он показывается один раз
+  4. Авторизация Basic: email аккаунта Atlassian + этот токен
+"""
+
+SERVER_HELP = """\
+Jira Server/Data Center: рекомендуется Personal Access Token.
+  1. Войдите в Jira → аватар → Profile (Профиль)
+  2. Personal Access Tokens → Create token
+  3. Название и срок действия → Create → скопируйте токен
+  4. Авторизация Bearer <token> (нужен Jira 8.14+)
+
+Старые версии без PAT: Basic с логином и паролем (если админ не запретил).
+Если включены SSO/CAPTCHA, пароль обычно не работает — нужен PAT.
+"""
+
+
+def auth_hint(status, auth_type, cloud):
+    lines = []
+    if status == 401:
+        lines.append("Jira отклонила учётные данные (HTTP 401).")
+        if cloud:
+            lines.append(
+                "Cloud принимает Basic: email владельца токена + API token. "
+                "Проверьте, что email совпадает с аккаунтом, а токен не отозван."
+            )
+        elif auth_type == "bearer":
+            lines.append(
+                "Для Bearer нужен Personal Access Token (Jira 8.14+), "
+                "а не пароль и не API token из Cloud. Проверьте срок действия."
+            )
+        else:
+            lines.append(
+                "Basic с паролем может быть запрещён (SSO/CAPTCHA) — "
+                "используйте Personal Access Token."
+            )
+    elif status == 403:
+        lines.append(
+            "Учётные данные приняты, но прав на ресурс нет (HTTP 403). "
+            "Проверьте права пользователя и scopes токена."
+        )
+    elif status == 0:
+        lines.append(
+            "Нет связи с Jira. Проверьте URL, VPN и прокси. "
+            "Если доступ идёт напрямую, добавьте --no-proxy."
+        )
+    return "\n".join(lines)
+
+
+def ask(text, default=None):
+    suffix = " [%s]" % default if default else ""
+    try:
+        answer = input("%s%s: " % (text, suffix)).strip()
+    except EOFError:
+        raise ConfigError(
+            "Нет интерактивного ввода. Для настройки без мастера:\n"
+            "  %s auth --non-interactive --url URL --token - "
+            "(токен читается из stdin; в Windows после ввода: Ctrl+Z, Enter)"
+            % launcher_hint()
+        ) from None
+    return answer or (default or "")
+
+
+def ask_secret(text):
+    try:
+        if sys.stdin.isatty():
+            value = getpass.getpass("%s: " % text)
+        else:
+            value = input("%s: " % text)
+    except EOFError:
+        raise ConfigError(
+            "Токен не введён. Для настройки без мастера передайте --token - "
+            "и подайте токен на stdin."
+        ) from None
+    return value.strip()
+
+
+def read_token(args, cfg):
+    raw = args.token
+    if raw == "-":
+        value = sys.stdin.read().strip()
+        if not value:
+            raise ConfigError("Пустой токен на stdin.")
+        return value
+    if raw:
+        return raw.strip()
+    if cfg.get("token"):
+        return cfg["token"]
+    raise ConfigError(
+        "Токен не задан. Передайте --token ... или --token - (чтение из stdin)."
+    )
+
+
+def describe_me(cfg, me):
+    name = me.get("displayName") or me.get("name") or "?"
+    email = me.get("emailAddress") or ""
+    suffix = " <%s>" % email if email else ""
+    print("Авторизация работает: %s%s" % (name, suffix))
+    print("URL: %s" % cfg["url"])
+    print("Тип авторизации: %s" % cfg.get("auth_type", "bearer"))
+    try:
+        info = api_request(cfg, "GET", "/rest/api/2/serverInfo")
+    except JiraError:
+        return
+    deployment = info.get("deploymentType") or "?"
+    version = info.get("version") or "?"
+    print("Jira: %s, версия %s" % (deployment, version))
+
+
+def cmd_auth(args, cfg):
+    if args.non_interactive:
+        return auth_noninteractive(args, cfg)
+    return auth_interactive(args, cfg)
+
+
+def auth_noninteractive(args, cfg):
+    url = normalize_url(args.url or cfg.get("url"))
+    token = read_token(args, cfg)
+    auth_type = (args.auth_type or cfg.get("auth_type")
+                 or guess_auth_type(url)).lower()
+    user = (args.user or cfg.get("user") or "").strip()
+    if auth_type == "basic" and not user:
+        raise ConfigError("Для Basic нужен --user (email для Jira Cloud).")
+    candidate = {
+        "url": url,
+        "auth_type": auth_type,
+        "token": token,
+        "user": user,
+        "no_proxy": bool(args.no_proxy or cfg.get("no_proxy")),
+    }
+    try:
+        me = api_request(candidate, "GET", "/rest/api/2/myself",
+                         timeout=args.timeout)
+    except JiraError as exc:
+        hint = auth_hint(exc.status, auth_type, is_cloud_host(url))
+        print(hint or "Ошибка Jira (HTTP %s)." % exc.status, file=sys.stderr)
+        if exc.message:
+            print("Ответ Jira: %s" % exc.message, file=sys.stderr)
+        return 4
+    path = save_config(candidate, args.config)
+    describe_me(candidate, me)
+    print("Настройки сохранены: %s (доступ: %s)."
+          % (path, permissions_note(path)))
+    return 0
+
+
+def choose_method(cloud, args, cfg):
+    if cloud:
+        print("\nОбнаружен Jira Cloud.")
+        print(CLOUD_HELP)
+        auth_type = "basic"
+        user = (args.user or cfg.get("user")
+                or ask("Email аккаунта Atlassian"))
+        return auth_type, user
+
+    print("\n" + SERVER_HELP)
+    choice = args.auth_type or ask(
+        "Тип авторизации: 1 — Personal Access Token (Bearer), "
+        "2 — логин и пароль (Basic)", "1")
+    if choice.lower() in ("2", "basic", "b"):
+        return "basic", (args.user or cfg.get("user") or ask("Логин"))
+    return "bearer", ""
+
+
+def auth_interactive(args, cfg):
+    print("=== Настройка доступа к Jira ===")
+    print("Мастер проверит доступ и сохранит настройки локально.\n")
+    url = args.url or cfg.get("url") or ""
+    provided_token = args.token if args.token not in (None, "-") else None
+
+    while True:
+        if not url:
+            url = ask("URL Jira (https://company.atlassian.net или "
+                      "https://jira.example.com)")
+        url = normalize_url(url)
+        cloud = is_cloud_host(url)
+        auth_type, user = choose_method(cloud, args, cfg)
+
+        while True:
+            if provided_token:
+                token = provided_token
+            else:
+                label = ("API token" if cloud else
+                         ("Пароль или токен" if auth_type == "basic"
+                          else "Personal Access Token"))
+                token = ask_secret(label)
+            if not token:
+                print("Токен не введён.")
+            else:
+                candidate = {
+                    "url": url,
+                    "auth_type": auth_type,
+                    "token": token,
+                    "user": user,
+                    "no_proxy": bool(args.no_proxy or cfg.get("no_proxy")),
+                }
+                try:
+                    me = api_request(candidate, "GET", "/rest/api/2/myself",
+                                     timeout=args.timeout)
+                except JiraError as exc:
+                    hint = auth_hint(exc.status, auth_type, cloud)
+                    print("\n" + (hint or "Ошибка Jira (HTTP %s)."
+                                  % exc.status), file=sys.stderr)
+                    if exc.message:
+                        print("Ответ Jira: %s" % exc.message, file=sys.stderr)
+                    provided_token = None
+                    action = ask(
+                        "[r] повторить ввод токена, [u] изменить URL или "
+                        "способ, [q] выйти", "r").lower()
+                    if action.startswith("q"):
+                        return 4
+                    if action.startswith("u"):
+                        url = ""
+                        break
+                    continue
+                path = save_config(candidate, args.config)
+                print()
+                describe_me(candidate, me)
+                print("Настройки сохранены: %s (доступ: %s)."
+                      % (path, permissions_note(path)))
+                print("Токен не публикуйте и не коммитьте.")
+                return 0
+        if url:
+            continue
+        # url сброшен — спросим заново на следующей итерации
+
+
+# --------------------------------------------------------------------------
+# Чтение
+# --------------------------------------------------------------------------
+
+def quote_key(key):
+    return urllib.parse.quote((key or "").strip(), safe="")
+
+
+def cmd_check(args, cfg):
+    me = api_request(cfg, "GET", "/rest/api/2/myself", timeout=args.timeout)
+    describe_me(cfg, me)
+    return 0
+
+
+def cmd_get(args, cfg):
+    params = {}
+    if not args.all_fields:
+        params["fields"] = args.fields or DEFAULT_FIELDS
+    if args.rendered:
+        params["expand"] = "renderedFields"
+    issue = api_request(cfg, "GET", "/rest/api/2/issue/" + quote_key(args.key),
+                        params=params, timeout=args.timeout)
+    dump(issue)
+    return 0
+
+
+def search_issues(cfg, jql, fields, limit, all_pages, timeout=None):
+    limit = max(1, limit)
+    page = min(100, limit)
+    try:
+        issues = []
+        start = 0
+        total = None
+        while True:
+            params = {
+                "jql": jql,
+                "startAt": start,
+                "maxResults": min(page, limit - len(issues)),
+            }
+            if fields:
+                params["fields"] = fields
+            payload = api_request(cfg, "GET", "/rest/api/2/search",
+                                  params=params, timeout=timeout)
+            total = payload.get("total", total)
+            batch = payload.get("issues") or []
+            issues.extend(batch)
+            start += len(batch)
+            if (not all_pages or len(issues) >= limit or not batch
+                    or (total is not None and start >= total)):
+                break
+        return issues, total, "/rest/api/2/search"
+    except JiraError as exc:
+        if exc.status not in (404, 410):
+            raise
+
+    issues = []
+    token = None
+    while True:
+        params = {"jql": jql, "maxResults": min(page, limit - len(issues))}
+        if fields:
+            params["fields"] = fields
+        if token:
+            params["nextPageToken"] = token
+        payload = api_request(cfg, "GET", "/rest/api/3/search/jql",
+                              params=params, timeout=timeout)
+        batch = payload.get("issues") or []
+        issues.extend(batch)
+        token = payload.get("nextPageToken")
+        if (not all_pages or len(issues) >= limit
+                or payload.get("isLast") or not token):
+            break
+    return issues, None, "/rest/api/3/search/jql"
+
+
+def cmd_search(args, cfg):
+    jql = " ".join(args.jql).strip()
+    if not jql:
+        raise UsageError("Не задан JQL.")
+    fields = None if args.all_fields else (args.fields or DEFAULT_FIELDS)
+    limit = args.max if args.all else args.limit
+    issues, total, endpoint = search_issues(
+        cfg, jql, fields, limit, args.all, timeout=args.timeout)
+    dump({
+        "jql": jql,
+        "endpoint": endpoint,
+        "total": total,
+        "returned": len(issues),
+        "issues": issues,
+    })
+    return 0
+
+
+def cmd_comments(args, cfg):
+    payload = api_request(
+        cfg, "GET", "/rest/api/2/issue/%s/comment" % quote_key(args.key),
+        params={"maxResults": args.limit}, timeout=args.timeout)
+    dump(payload)
+    return 0
+
+
+def cmd_transitions(args, cfg):
+    payload = api_request(
+        cfg, "GET", "/rest/api/2/issue/%s/transitions" % quote_key(args.key),
+        timeout=args.timeout)
+    rows = []
+    for item in payload.get("transitions") or []:
+        rows.append({
+            "id": item.get("id"),
+            "name": item.get("name"),
+            "to": (item.get("to") or {}).get("name"),
+        })
+    dump({"issue": args.key, "transitions": rows})
+    return 0
+
+
+def cmd_projects(args, cfg):
+    payload = api_request(cfg, "GET", "/rest/api/2/project",
+                          timeout=args.timeout)
+    query = (args.query or "").strip().lower()
+    rows = []
+    for item in payload if isinstance(payload, list) else []:
+        key = item.get("key") or ""
+        name = item.get("name") or ""
+        if query and query not in key.lower() and query not in name.lower():
+            continue
+        rows.append({"key": key, "name": name})
+    dump(rows)
+    return 0
+
+
+def cmd_fields(args, cfg):
+    payload = api_request(cfg, "GET", "/rest/api/2/field",
+                          timeout=args.timeout)
+    query = (args.query or "").strip().lower()
+    rows = []
+    for item in payload if isinstance(payload, list) else []:
+        name = item.get("name") or ""
+        field_id = item.get("id") or ""
+        if query and query not in name.lower() and query not in field_id.lower():
+            continue
+        rows.append({
+            "id": field_id,
+            "name": name,
+            "custom": bool(item.get("custom")),
+        })
+    dump(rows)
+    return 0
+
+
+def cmd_config_show(args, cfg):
+    path = config_path(args.config)
+    source = Path(cfg.get("_path") or path)
+    exists = "есть" if path.exists() else "нет"
+    token = cfg.get("token") or ""
+    token_note = "*** (%d символов)" % len(token) if token else "(не задан)"
+    print("Файл: %s (%s)" % (path, exists))
+    if source != path:
+        print("Прочитано из: %s" % source)
+        print("При сохранении настройки переедут в канонический путь.")
+    print("Права доступа: %s"
+          % permissions_note(path if path.exists() else source))
+    print("URL: %s" % (cfg.get("url") or "(не задан)"))
+    print("Тип авторизации: %s" % cfg.get("auth_type", "bearer"))
+    print("Пользователь: %s" % (cfg.get("user") or "(не задан)"))
+    print("Токен: %s" % token_note)
+    print("Обход прокси: %s" % ("да" if cfg.get("no_proxy") else
+                                "нет (используются HTTPS_PROXY/NO_PROXY)"))
+    print("Примечание: переменные JIRA_* перекрывают значения файла.")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Запись (только с подтверждением)
+# --------------------------------------------------------------------------
+
+def require_yes(args, action):
+    if getattr(args, "yes", False) or os.environ.get(WRITE_ENV) == "1":
+        return
+    raise UsageError(
+        "Операция «%s» изменяет данные Jira. Подтвердите: добавьте --yes "
+        "(или JIRA_ALLOW_WRITE=1 для автоматизации)." % action
+    )
+
+
+def cmd_transition(args, cfg):
+    key = quote_key(args.key)
+    payload = api_request(cfg, "GET",
+                          "/rest/api/2/issue/%s/transitions" % key,
+                          timeout=args.timeout)
+    transitions = payload.get("transitions") or []
+    wanted = args.status.strip()
+    matches = []
+    for item in transitions:
+        if wanted.isdigit() and str(item.get("id")) == wanted:
+            matches.append(item)
+            continue
+        name = (item.get("name") or "").strip().casefold()
+        target = ((item.get("to") or {}).get("name") or "").strip().casefold()
+        if wanted.casefold() in (name, target):
+            matches.append(item)
+    if not matches:
+        available = ", ".join(
+            "%s (%s)" % (t.get("name"), (t.get("to") or {}).get("name"))
+            for t in transitions) or "нет доступных переходов"
+        raise UsageError(
+            "Переход «%s» не найден. Доступно: %s" % (args.status, available))
+    if len(matches) > 1:
+        dump([{"id": t.get("id"), "name": t.get("name"),
+               "to": (t.get("to") or {}).get("name")} for t in matches])
+        raise UsageError(
+            "Несколько переходов совпали. Повторите с точным id из списка.")
+    transition = matches[0]
+    require_yes(args, "перевод %s в «%s»" % (args.key, transition.get("name")))
+    body = {"transition": {"id": str(transition.get("id"))}}
+    if args.comment:
+        body["update"] = {"comment": [{"add": {"body": args.comment}}]}
+    api_request(cfg, "POST", "/rest/api/2/issue/%s/transitions" % key,
+                data=body, timeout=args.timeout)
+    print("%s: выполнен переход «%s» (id %s)."
+          % (args.key, transition.get("name"), transition.get("id")))
+    return 0
+
+
+def read_text_file(path):
+    """Прочитать текстовый файл: UTF-8 (с BOM), локальная кодировка, cp1251."""
+    data = Path(path).expanduser().read_bytes()
+    encodings = ["utf-8-sig", "utf-8",
+                 locale.getpreferredencoding(False) or "", "cp1251"]
+    seen = set()
+    for encoding in encodings:
+        if not encoding or encoding.lower() in seen:
+            continue
+        seen.add(encoding.lower())
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def read_text(args):
+    if args.text is not None:
+        return args.text
+    if args.file:
+        if args.file == "-":
+            return sys.stdin.read()
+        return read_text_file(args.file)
+    raise UsageError("Передайте --text TEXT или --file FILE (- для stdin).")
+
+
+def cmd_comment(args, cfg):
+    text = read_text(args).strip()
+    if not text:
+        raise UsageError("Комментарий пустой.")
+    require_yes(args, "комментарий к %s" % args.key)
+    payload = api_request(
+        cfg, "POST", "/rest/api/2/issue/%s/comment" % quote_key(args.key),
+        data={"body": text}, timeout=args.timeout)
+    print("Комментарий добавлен к %s (id %s)."
+          % (args.key, payload.get("id", "?")))
+    return 0
+
+
+def parse_field(raw):
+    if "=" not in raw:
+        raise UsageError("Поле задаётся как key=value: %s" % raw)
+    key, value = raw.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if value[:1] in ("[", "{"):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            raise UsageError("Некорректный JSON в поле %s: %s"
+                             % (key, raw)) from None
+    return key, value
+
+
+def load_fields_json(path):
+    if not path:
+        return {}
+    raw = read_text_file(path)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise UsageError("Некорректный JSON в %s: %s" % (path, exc)) from None
+    if not isinstance(data, dict):
+        raise UsageError("JSON с полями должен быть объектом.")
+    if isinstance(data.get("fields"), dict):
+        data = data["fields"]
+    return data
+
+
+def cmd_create(args, cfg):
+    fields = load_fields_json(args.json)
+    fields["project"] = {"key": args.project}
+    fields["issuetype"] = {"name": args.type}
+    fields["summary"] = args.summary
+    if args.description is not None:
+        fields["description"] = args.description
+    for raw in args.field:
+        key, value = parse_field(raw)
+        fields[key] = value
+    require_yes(args, "создание задачи «%s»" % args.summary)
+    payload = api_request(cfg, "POST", "/rest/api/2/issue",
+                          data={"fields": fields}, timeout=args.timeout)
+    key = payload.get("key", "?")
+    print("Задача создана: %s" % key)
+    base = (cfg.get("url") or "").rstrip("/")
+    if base:
+        print("%s/browse/%s" % (base, key))
+    return 0
+
+
+def cmd_edit(args, cfg):
+    fields = load_fields_json(args.json)
+    for raw in args.field:
+        key, value = parse_field(raw)
+        fields[key] = value
+    if not fields:
+        raise UsageError("Не заданы поля: используйте --field key=value "
+                         "или --json FILE.")
+    require_yes(args, "изменение %s" % args.key)
+    api_request(cfg, "PUT", "/rest/api/2/issue/%s" % quote_key(args.key),
+                data={"fields": fields}, timeout=args.timeout)
+    print("%s: поля обновлены." % args.key)
+    return 0
+
+
+def cmd_api(args, cfg):
+    method = args.method.upper()
+    if method != "GET":
+        require_yes(args, "%s %s" % (method, args.path))
+    params = {}
+    for raw in args.query:
+        if "=" not in raw:
+            raise UsageError("--query задаётся как key=value: %s" % raw)
+        key, value = raw.split("=", 1)
+        params[key] = value
+    data = None
+    if args.data:
+        if args.data.startswith("@"):
+            data = load_fields_json(args.data[1:])
+        else:
+            try:
+                data = json.loads(args.data)
+            except json.JSONDecodeError:
+                raise UsageError("--data должен быть JSON или @file.") from None
+    payload = api_request(cfg, method, args.path, params=params, data=data,
+                          timeout=args.timeout)
+    dump(payload)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def dump(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="jira",
+        description="Универсальный CLI для Jira REST API v2 "
+                    "(Cloud и Server/Data Center).",
+    )
+    parser.add_argument("--version", action="version",
+                        version="jira-skill " + VERSION)
+    parser.add_argument("--config", help="путь к файлу конфигурации")
+    parser.add_argument("--no-proxy", action="store_true",
+                        help="не использовать HTTPS_PROXY/HTTP_PROXY")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help="таймаут HTTP, секунд (по умолчанию 30)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    auth = sub.add_parser("auth", help="мастер настройки доступа")
+    auth.add_argument("--url")
+    auth.add_argument("--user", "--email", dest="user",
+                      help="логин или email (для Cloud — email)")
+    auth.add_argument("--token",
+                      help="токен; '-' — прочитать из stdin")
+    auth.add_argument("--auth-type", choices=["bearer", "basic"])
+    auth.add_argument("--non-interactive", action="store_true",
+                      help="без вопросов, только флаги/переменные")
+    auth.set_defaults(func=cmd_auth)
+
+    check = sub.add_parser("check", help="проверить авторизацию")
+    check.set_defaults(func=cmd_check)
+
+    get = sub.add_parser("get", help="прочитать задачу")
+    get.add_argument("key")
+    get.add_argument("--fields",
+                     help="список полей через запятую (по умолчанию %s)"
+                          % DEFAULT_FIELDS)
+    get.add_argument("--all-fields", action="store_true",
+                     help="вернуть все поля")
+    get.add_argument("--rendered", action="store_true",
+                     help="добавить renderedFields (HTML)")
+    get.set_defaults(func=cmd_get)
+
+    search = sub.add_parser("search", help="поиск задач по JQL")
+    search.add_argument("jql", nargs="+")
+    search.add_argument("--fields",
+                        help="список полей через запятую")
+    search.add_argument("--all-fields", action="store_true")
+    search.add_argument("--limit", type=int, default=25,
+                        help="сколько задач вернуть (по умолчанию 25)")
+    search.add_argument("--all", action="store_true",
+                        help="листать все страницы до --max")
+    search.add_argument("--max", type=int, default=500,
+                        help="потолок для --all (по умолчанию 500)")
+    search.set_defaults(func=cmd_search)
+
+    comments = sub.add_parser("comments", help="комментарии задачи")
+    comments.add_argument("key")
+    comments.add_argument("--limit", type=int, default=50)
+    comments.set_defaults(func=cmd_comments)
+
+    transitions = sub.add_parser("transitions", help="доступные переходы")
+    transitions.add_argument("key")
+    transitions.set_defaults(func=cmd_transitions)
+
+    transition = sub.add_parser("transition", help="сменить статус")
+    transition.add_argument("key")
+    transition.add_argument("status", help="название статуса/перехода или id")
+    transition.add_argument("--comment")
+    transition.add_argument("--yes", action="store_true")
+    transition.set_defaults(func=cmd_transition)
+
+    comment = sub.add_parser("comment", help="добавить комментарий")
+    comment.add_argument("key")
+    comment.add_argument("--text")
+    comment.add_argument("--file")
+    comment.add_argument("--yes", action="store_true")
+    comment.set_defaults(func=cmd_comment)
+
+    create = sub.add_parser("create", help="создать задачу")
+    create.add_argument("--project", required=True)
+    create.add_argument("--type", required=True)
+    create.add_argument("--summary", required=True)
+    create.add_argument("--description")
+    create.add_argument("--field", action="append", default=[],
+                        help="дополнительное поле key=value (можно повторять)")
+    create.add_argument("--json", help="JSON-файл с полями")
+    create.add_argument("--yes", action="store_true")
+    create.set_defaults(func=cmd_create)
+
+    edit = sub.add_parser("edit", help="изменить задачу")
+    edit.add_argument("key")
+    edit.add_argument("--field", action="append", default=[])
+    edit.add_argument("--json")
+    edit.add_argument("--yes", action="store_true")
+    edit.set_defaults(func=cmd_edit)
+
+    projects = sub.add_parser("projects", help="список проектов")
+    projects.add_argument("query", nargs="?")
+    projects.set_defaults(func=cmd_projects)
+
+    fields = sub.add_parser("fields", help="список полей Jira")
+    fields.add_argument("query", nargs="?")
+    fields.set_defaults(func=cmd_fields)
+
+    api = sub.add_parser("api", help="произвольный запрос к REST API")
+    api.add_argument("method")
+    api.add_argument("path")
+    api.add_argument("--query", action="append", default=[],
+                     help="параметр query key=value (можно повторять)")
+    api.add_argument("--data", help="JSON-тело или @file")
+    api.add_argument("--yes", action="store_true")
+    api.set_defaults(func=cmd_api)
+
+    config = sub.add_parser("config", help="настройки")
+    config_sub = config.add_subparsers(dest="config_command", required=True)
+    config_show = config_sub.add_parser("show", help="показать настройки")
+    config_show.set_defaults(func=cmd_config_show)
+
+    return parser
+
+
+def configure_stdio():
+    """UTF-8 в консоли и в перенаправленном выводе (Windows: cp1251/cp866)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def main(argv=None):
+    configure_stdio()
+    args = build_parser().parse_args(argv)
+    cfg = {}
+    try:
+        cfg = load_config(args.config)
+        if args.no_proxy:
+            cfg["no_proxy"] = True
+        if args.timeout:
+            cfg["_timeout"] = args.timeout
+        return args.func(args, cfg)
+    except UsageError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    except JiraError as exc:
+        if exc.status in (401, 403):
+            print(auth_hint(exc.status, cfg.get("auth_type", "bearer"),
+                            is_cloud_host(cfg.get("url", ""))),
+                  file=sys.stderr)
+            if exc.message:
+                print("Ответ Jira: %s" % exc.message, file=sys.stderr)
+            print("\nНастройка доступа: %s auth" % launcher_hint(),
+                  file=sys.stderr)
+            return 4
+        if exc.status:
+            print("Ошибка Jira (HTTP %s): %s" % (exc.status, exc.message),
+                  file=sys.stderr)
+        else:
+            print(exc.message, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nПрервано.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
