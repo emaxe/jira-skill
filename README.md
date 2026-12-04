@@ -24,14 +24,16 @@ URL и способ авторизации задаются при первом 
 
 ### Как скилл
 
-Скопируйте (или склонируйте) каталог в папку скиллов вашего агента:
+Склонируйте репозиторий и скопируйте каталог `skills/jira` в папку скиллов
+вашего агента:
 
 ```bash
-git clone https://github.com/emaxe/jira-skill.git ~/.config/opencode/skills/jira
+git clone https://github.com/emaxe/jira-skill.git /tmp/jira-skill
+cp -R /tmp/jira-skill/skills/jira ~/.config/opencode/skills/jira
 ```
 
-Для проекта — в `<project>/skills/jira`. Структура репозитория повторяет
-формат скилла: `SKILL.md` описывает сценарии, `scripts/jira` — исполнение.
+Для проекта — в `<project>/skills/jira`. Содержимое каталога — это и есть
+скилл: `SKILL.md` описывает сценарии, `scripts/jira` исполняет.
 
 ### Как CLI
 
