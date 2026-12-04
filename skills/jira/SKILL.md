@@ -1,6 +1,17 @@
 ---
 name: jira
-description: Работа с Jira через REST API v2 — любая инсталляция Jira Cloud или Server/Data Center, без привязки к конкретному хосту. Чтение задач, JQL-поиск, комментарии, смена статусов, создание и редактирование задач. Включает проверку авторизации и интерактивный мастер настройки (URL, email/логин, API token или Personal Access Token). Используй при любом упоминании Jira, тикетов, задач, JQL, досок, спринтов, комментариев или смены статуса — даже если слово «Jira» не названо явно, например «посмотри задачу PROJ-123» или «что там по тикету». Universal Jira skill for Cloud and Server/Data Center: configurable URL and token, no hardcoded instance. Works on macOS, Linux and Windows (Python 3.7+, token kept in the OS user config dir).
+description: >-
+  Работа с Jira через REST API v2 — любая инсталляция Jira Cloud или
+  Server/Data Center, без привязки к конкретному хосту. Чтение задач,
+  JQL-поиск, комментарии, смена статусов, создание и редактирование задач.
+  Включает проверку авторизации и интерактивный мастер настройки (URL,
+  email/логин, API token или Personal Access Token). Используй при любом
+  упоминании Jira, тикетов, задач, JQL, досок, спринтов, комментариев или
+  смены статуса — даже если слово «Jira» не названо явно, например
+  «посмотри задачу PROJ-123» или «что там по тикету». Universal Jira skill
+  for Cloud and Server/Data Center with configurable URL and token, no
+  hardcoded instance. Works on macOS, Linux and Windows (Python 3.7+, token
+  kept in the OS user config dir).
 ---
 
 # Jira (универсальный скилл)
