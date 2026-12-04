@@ -1,7 +1,5 @@
 # jira-skill
 
-[![skills.sh](https://skills.sh/b/emaxe/jira-skill)](https://skills.sh/emaxe/jira-skill)
-
 Универсальный скилл + CLI для Jira REST API v2. Работает с любой инсталляцией:
 Jira Cloud (`https://<company>.atlassian.net`) и Jira Server / Data Center
 (`https://jira.example.com`). Ничего не зашито под конкретную компанию —
@@ -25,6 +23,8 @@ URL и способ авторизации задаются при первом 
 ## Установка
 
 ### Через skills.sh (одной командой)
+
+Страница скилла: https://www.skills.sh/emaxe/jira-skill/jira
 
 ```bash
 # в текущий проект (OpenCode: .agents/skills/jira)
